@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, net::IpAddr, sync::Arc, time::{Duration, Instan
 use tauri::{AppHandle, Emitter};
 use tokio::{net::{lookup_host, TcpStream, UdpSocket}, process::Command, time::timeout};
 
-const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) NetworkRadar/0.1";
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) NetScope/0.2";
 
 pub fn hidden(program: &str) -> Command {
     #[allow(unused_mut)]
@@ -37,10 +37,11 @@ pub fn explain(e: &reqwest::Error) -> String {
 }
 
 // ---------- DNS ----------
-pub fn dns_query(domain: &str) -> Vec<u8> {
+pub fn dns_query(domain: &str) -> Vec<u8> { dns_query_type(domain, 1) }
+pub fn dns_query_type(domain: &str, qtype: u8) -> Vec<u8> {
     let mut q = vec![0x4e, 0x52, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     for l in domain.trim_end_matches('.').split('.') { q.push(l.len().min(63) as u8); q.extend(l.bytes().take(63)); }
-    q.extend([0, 0, 1, 0, 1]);
+    q.extend([0, 0, qtype, 0, 1]);
     q
 }
 /// Returns (rcode, A records).
@@ -68,23 +69,110 @@ pub fn dns_parse(b: &[u8]) -> Option<(u8, Vec<String>)> {
     }
     Some((b[3] & 0x0f, ips))
 }
+async fn exchange(server: &str, q: Vec<u8>) -> Result<Vec<u8>, String> {
+    if server.starts_with("https://") {
+        // one pooled client: repeated probes reuse the TLS session instead of paying a handshake each time
+        static DOH: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+        let c = DOH.get_or_init(|| reqwest::Client::builder().user_agent(UA).no_proxy().timeout(Duration::from_secs(4)).build().unwrap_or_default());
+        let r = c.post(server).header("content-type", "application/dns-message").header("accept", "application/dns-message")
+            .body(q).send().await.map_err(|e| explain(&e))?;
+        return Ok(r.error_for_status().map_err(|e| explain(&e))?.bytes().await.map_err(|e| explain(&e))?.to_vec());
+    }
+    if let Some(host) = server.strip_prefix("tls://") {
+        return timeout(Duration::from_secs(5), dot(host, q)).await.map_err(|_| "تایم‌اوت")?;
+    }
+    let ip: IpAddr = server.parse().map_err(|_| "آدرس DNS نامعتبر")?;
+    let s = UdpSocket::bind(if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await.map_err(|e| e.to_string())?;
+    s.connect((ip, 53)).await.map_err(|e| e.to_string())?;
+    s.send(&q).await.map_err(|e| e.to_string())?;
+    let mut buf = [0u8; 4096];
+    let n = timeout(Duration::from_secs(3), s.recv(&mut buf)).await.map_err(|_| "تایم‌اوت")?.map_err(|e| e.to_string())?;
+    Ok(buf[..n].to_vec())
+}
+async fn dot(host: &str, q: Vec<u8>) -> Result<Vec<u8>, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tls_stream(host, 853, host, &[]).await?;
+    let mut msg = (q.len() as u16).to_be_bytes().to_vec();
+    msg.extend(q);
+    s.write_all(&msg).await.map_err(|e| e.to_string())?;
+    let n = s.read_u16().await.map_err(|e| e.to_string())? as usize;
+    let mut buf = vec![0; n];
+    s.read_exact(&mut buf).await.map_err(|e| e.to_string())?;
+    Ok(buf)
+}
 async fn resolve_once(server: &str, domain: &str) -> Result<(u8, Vec<String>), String> {
-    let q = dns_query(domain);
-    let bytes = if server.starts_with("https://") {
-        let r = client("direct", 4)?.post(server).header("content-type", "application/dns-message")
-            .header("accept", "application/dns-message").body(q).send().await.map_err(|e| explain(&e))?;
-        r.error_for_status().map_err(|e| explain(&e))?.bytes().await.map_err(|e| explain(&e))?.to_vec()
-    } else {
-        let ip: IpAddr = server.parse().map_err(|_| "آدرس DNS نامعتبر")?;
-        let s = UdpSocket::bind(if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).await.map_err(|e| e.to_string())?;
-        s.connect((ip, 53)).await.map_err(|e| e.to_string())?;
-        s.send(&q).await.map_err(|e| e.to_string())?;
-        let mut buf = [0u8; 2048];
-        let n = timeout(Duration::from_secs(3), s.recv(&mut buf)).await.map_err(|_| "تایم‌اوت")?.map_err(|e| e.to_string())?;
-        buf[..n].to_vec()
-    };
+    let bytes = exchange(server, dns_query(domain)).await?;
     dns_parse(&bytes).ok_or_else(|| "پاسخ نامعتبر".into())
 }
+
+/// One timed query, used by the live monitor.
+#[tauri::command]
+pub async fn dns_probe(server: String, domain: String) -> Result<f64, String> {
+    let t = Instant::now();
+    match resolve_once(&server, &domain).await? {
+        (0, a) if a.iter().any(|i| i.starts_with("10.10.3")) => Err("پاسخ مسموم".into()),
+        (0, a) if !a.is_empty() => Ok(ms(t)),
+        (code, _) => Err(format!("بدون رکورد (rcode {code})")),
+    }
+}
+
+/// (name index after the name, decoded name), following compression pointers.
+fn dns_name(b: &[u8], mut i: usize) -> Option<(usize, String)> {
+    let (mut name, mut end, mut hops) = (Vec::new(), None, 0);
+    loop {
+        let n = *b.get(i)? as usize;
+        if n & 0xc0 == 0xc0 {
+            end.get_or_insert(i + 2);
+            i = ((n & 0x3f) << 8) | *b.get(i + 1)? as usize;
+            hops += 1;
+            if hops > 10 { return None; }
+        } else if n == 0 {
+            return Some((end.unwrap_or(i + 1), name.join(".")));
+        } else {
+            name.push(String::from_utf8_lossy(b.get(i + 1..i + 1 + n)?).into_owned());
+            i += n + 1;
+        }
+    }
+}
+/// (type, ttl, value) for every answer record.
+pub fn dns_answers(b: &[u8]) -> Option<Vec<(u16, u32, String)>> {
+    let count = |i: usize| Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]));
+    let mut i = 12;
+    for _ in 0..count(4)? { i = dns_name(b, i)?.0 + 4; }
+    let mut out = vec![];
+    for _ in 0..count(6)? {
+        i = dns_name(b, i)?.0;
+        let h = b.get(i..i + 10)?;
+        let (typ, len) = (u16::from_be_bytes([h[0], h[1]]), u16::from_be_bytes([h[8], h[9]]) as usize);
+        let ttl = u32::from_be_bytes([h[4], h[5], h[6], h[7]]);
+        let at = i + 10;
+        let d = b.get(at..at + len)?;
+        let value = match typ {
+            1 if len == 4 => format!("{}.{}.{}.{}", d[0], d[1], d[2], d[3]),
+            28 if len == 16 => std::net::Ipv6Addr::from(<[u8; 16]>::try_from(d).ok()?).to_string(),
+            2 | 5 => dns_name(b, at)?.1,
+            15 => format!("{} {}", count(at)?, dns_name(b, at + 2)?.1),
+            16 => { let (mut s, mut j) = (String::new(), 0); while j < len { let n = d[j] as usize; s.push_str(&String::from_utf8_lossy(d.get(j + 1..j + 1 + n)?)); j += n + 1; } s }
+            _ => String::new(),
+        };
+        if !value.is_empty() { out.push((typ, ttl, value)); }
+        i = at + len;
+    }
+    Some(out)
+}
+#[tauri::command]
+pub async fn dns_records(server: String, domain: String) -> Result<Vec<Value>, String> {
+    if !valid_host(&domain) { return Err("دامنه نامعتبر".into()); }
+    let mut out = vec![];
+    for (name, code) in [("A", 1u8), ("AAAA", 28), ("CNAME", 5), ("NS", 2), ("MX", 15), ("TXT", 16)] {
+        let bytes = exchange(&server, dns_query_type(&domain, code)).await?;
+        for (typ, ttl, value) in dns_answers(&bytes).unwrap_or_default() {
+            if typ == u16::from(code) { out.push(json!({ "type": name, "ttl": ttl, "value": value })); }
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Serialize)]
 pub struct DnsResult { server: String, ok: u32, total: u32, avg: Option<f64>, ips: Vec<String>, poisoned: bool, error: Option<String> }
 
@@ -107,7 +195,7 @@ pub async fn dns_test(server: String, domain: String, count: u32) -> DnsResult {
 
 // ---------- ping ----------
 #[derive(Serialize)]
-pub struct Ping { sent: u32, received: u32, loss: f64, avg: Option<f64>, raw: String }
+pub struct Ping { sent: u32, pub received: u32, loss: f64, pub avg: Option<f64>, raw: String }
 
 pub fn parse_times(out: &str) -> Vec<f64> {
     out.lines().filter(|l| !l.contains(',')).filter_map(|l| {
@@ -144,7 +232,7 @@ pub async fn tcp_ping(host: String, port: u16) -> Result<f64, String> {
 
 // ---------- HTTP ----------
 #[derive(Serialize)]
-pub struct Http { ok: bool, status: Option<u16>, time: f64, verdict: String, final_url: String }
+pub struct Http { pub ok: bool, pub status: Option<u16>, time: f64, pub verdict: String, final_url: String }
 
 pub fn is_block_page(body: &str) -> bool {
     body.len() < 4000 && (body.contains("//10.10.34.") || body.contains("peyvandha.ir"))
@@ -268,19 +356,19 @@ pub async fn subdomains(domain: String, proxy: String) -> Result<Value, String> 
 }
 
 // ---------- TLS ----------
-pub async fn tls(addr: &str, port: u16, sni: &str) -> Result<Value, String> {
+async fn tls_stream(addr: &str, port: u16, sni: &str, alpn: &[&str]) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     use tokio_rustls::{rustls, TlsConnector};
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions().map_err(|e| e.to_string())?.with_root_certificates(roots).with_no_client_auth();
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    cfg.alpn_protocols = alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
     let name = rustls::pki_types::ServerName::try_from(sni.to_string()).map_err(|_| "SNI نامعتبر")?;
+    let tcp = TcpStream::connect((addr, port)).await.map_err(|e| format!("TCP: {e}"))?;
+    TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await.map_err(|e| format!("TLS: {e}"))
+}
+pub async fn tls(addr: &str, port: u16, sni: &str) -> Result<Value, String> {
     let t = Instant::now();
-    let fut = async {
-        let tcp = TcpStream::connect((addr, port)).await.map_err(|e| format!("TCP: {e}"))?;
-        TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await.map_err(|e| format!("TLS: {e}"))
-    };
-    let s = timeout(Duration::from_secs(8), fut).await.map_err(|_| "TLS: تایم‌اوت")??;
+    let s = timeout(Duration::from_secs(8), tls_stream(addr, port, sni, &["h2", "http/1.1"])).await.map_err(|_| "TLS: تایم‌اوت")??;
     let time = ms(t);
     let c = s.get_ref().1;
     let days = c.peer_certificates().and_then(|p| p.first())
@@ -289,6 +377,29 @@ pub async fn tls(addr: &str, port: u16, sni: &str) -> Result<Value, String> {
 }
 #[tauri::command]
 pub async fn tls_probe(host: String, port: u16, sni: String) -> Result<Value, String> { tls(&host, port, &sni).await }
+
+// ---------- route & MTU ----------
+#[tauri::command]
+pub async fn trace(host: String) -> Result<String, String> {
+    if !valid_host(&host) { return Err("آدرس نامعتبر".into()); }
+    let mut c = if cfg!(windows) { let mut c = hidden("tracert"); c.args(["-d", "-h", "20", "-w", "900"]); c } else { let mut c = hidden("traceroute"); c.args(["-n", "-m", "20", "-w", "1"]); c };
+    let o = timeout(Duration::from_secs(90), c.arg(&host).output()).await.map_err(|_| "تایم‌اوت")?.map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+/// Largest path MTU, found by binary search with the don't-fragment bit (at most 10 pings).
+#[tauri::command]
+pub async fn mtu(host: String) -> Result<Option<u32>, String> {
+    if !valid_host(&host) || host.contains(':') { return Err("یک دامنه یا IPv4 بده".into()); }
+    let (mut lo, mut hi, mut best) = (548u32, 1472u32, None);
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let mut c = hidden("ping");
+        if cfg!(windows) { c.args(["-4", "-n", "1", "-w", "1500", "-f", "-l", &mid.to_string()]); } else { c.args(["-4", "-c", "1", "-W", "2", "-M", "do", "-s", &mid.to_string()]); }
+        let o = c.arg(&host).output().await.map_err(|e| e.to_string())?;
+        if parse_times(&String::from_utf8_lossy(&o.stdout)).is_empty() { hi = mid - 1; } else { best = Some(mid + 28); lo = mid + 1; }
+    }
+    Ok(best)
+}
 
 #[cfg(test)]
 mod tests {
@@ -303,6 +414,13 @@ mod tests {
     fn block_page() {
         assert!(is_block_page(r#"<iframe src="http://10.10.34.35?type=Invalid Site">"#));
         assert!(!is_block_page("<html>hello</html>"));
+    }
+    #[test]
+    fn records_follow_pointers() {
+        let mut r = dns_query_type("a.ir", 15);
+        r[2] = 0x81; r[7] = 1;
+        r.extend([0xc0, 12, 0, 15, 0, 1, 0, 0, 1, 44, 0, 7, 0, 10, 2, b'm', b'x', 0xc0, 12]);
+        assert_eq!(dns_answers(&r), Some(vec![(15, 300, "10 mx.a.ir".to_string())]));
     }
     #[test]
     fn dns_answer() {

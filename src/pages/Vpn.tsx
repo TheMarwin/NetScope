@@ -1,106 +1,49 @@
-import { Scissors, ShieldCheck, Stethoscope, Waves } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { avg, call, lines, log, on, useApp, useStored } from "../lib";
-import { Badge, Btn, Card, Chart, Field, Table } from "../ui";
-import { ipInfo } from "./Dashboard";
+import { ChartLine, Scissors, ShieldCheck, Stethoscope, Waves } from "lucide-react";
+import { useRef, useState } from "react";
+import { lines, stats } from "../logic";
+import { Net, beep, call, ipInfo, log, read, useEvent, useSettings, useStored } from "../lib";
+import { Badge, Btn, Chart, Facts, Field, L, Panel, Sheet, Stat, Table } from "../ui";
 
-function Config({ value, set }: { value: string; set: (v: string) => void }) {
-  return <textarea placeholder="vless:// | vmess:// | trojan://" value={value} onChange={(e) => set(e.target.value.trim())} />;
-}
+const MAX_COMBOS = 60;
 
-export function Compare() {
-  const { s, beep } = useApp();
+export default function Vpn() {
+  const { s } = useSettings();
   const [link, setLink] = useStored("vpn.link", "");
+  const [node, setNode] = useState<any>();
   const [times, setTimes] = useState(3);
-  const [label, setLabel] = useState("");
-  const [runs, setRuns] = useStored<any[]>("vpn.runs", []);
-
-  const test = async () => {
-    const node = await call("parse_config", { link });
-    // direct lookup so the operator is detected, not the VPN exit
-    const info = await ipInfo("direct").catch(() => null);
-    const operator = label.trim() || info?.isp || "نامشخص";
-    const ping = await call("ping", { host: node.host, count: times, v6: node.host.includes(":") }).catch(() => null);
-    const r = await call("xray_test", { link, xray: s.xray, times, fragment: null });
-    const row = { operator, server: `${node.host}:${node.port}`, name: node.name, ping: ping?.avg ?? null, loss: ping?.loss ?? null, delay: r.avg, ok: r.ok, total: r.total, error: r.error, at: Date.now() };
-    setRuns((o) => [row, ...o.filter((x) => !(x.operator === operator && x.server === row.server))]);
-    beep(r.ok > 0); log("تست کانفیگ", row);
-  };
-  const score = (r: any) => (r.total - r.ok) * 100000 + (r.delay ?? 99999);
-  const ranked = [...runs].sort((a, b) => score(a) - score(b));
-
-  return (<>
-    <Card title="تست کانفیگ روی هر اینترنت" icon={<ShieldCheck size={17} />} actions={<><Btn kind="primary" onClick={test}>تست روی اینترنت فعلی</Btn><Btn kind="danger" onClick={() => setRuns([])}>پاک کردن مقایسه</Btn></>}>
-      <Config value={link} set={setLink} />
-      <div className="row"><Field label="دفعات تست"><input type="number" min={1} max={20} value={times} onChange={(e) => setTimes(+e.target.value)} /></Field>
-        <Field label="نام اپراتور (خالی = خودکار)"><input value={label} placeholder="همراه اول، ایرانسل، ..." onChange={(e) => setLabel(e.target.value)} /></Field></div>
-      <p className="muted">VPN سیستم را خاموش کن، تست بگیر، اینترنت را عوض کن و دوباره بزن.</p>
-    </Card>
-    <Card title="مقایسه‌ی اپراتورها" icon={<Waves size={17} />}>
-      {ranked.length > 1 && <p><span className="good">بهترین: {ranked[0].operator}</span> · <span className="bad">بیشترین اختلال: {ranked.at(-1).operator}</span></p>}
-      <Table head={["اپراتور", "سرور", "پینگ", "تأخیر واقعی", "موفق"]} rows={ranked.map((r) => [
-        r.operator, <span className="ltr">{r.server}</span>, r.ping != null ? `${r.ping} ms (${Math.round(r.loss)}% loss)` : "بدون پاسخ",
-        r.delay != null ? `${r.delay} ms` : <small className="bad">{r.error}</small>, <Badge tone={r.ok === r.total ? "good" : r.ok ? "warn" : "bad"}>{r.ok}/{r.total}</Badge>])} />
-    </Card>
-  </>);
-}
-
-export function Fragment() {
-  const { s, beep } = useApp();
-  const [link, setLink] = useStored("vpn.link", "");
-  const [packets, setPackets] = useStored("frag.p", "tlshello\n1-3\n1-1");
-  const [sizes, setSizes] = useStored("frag.l", "1-3\n10-20\n40-60\n100-200\n300-500");
-  const [delays, setDelays] = useStored("frag.d", "1-2\n10-20\n30-50");
-  const [times, setTimes] = useState(3);
-  const [res, setRes] = useState<any[]>([]);
-  const [progress, setProgress] = useState("");
-  const stop = useRef(false);
-
-  const run = async () => {
-    stop.current = false; setRes([]);
-    const combos: (any | null)[] = [null];
-    for (const p of lines(packets)) for (const l of lines(sizes)) for (const d of lines(delays)) combos.push({ packets: p, length: l, interval: d });
-    for (let i = 0; i < combos.length && !stop.current; i++) {
-      setProgress(`${i + 1} / ${combos.length}`);
-      const r = await call("xray_test", { link, xray: s.xray, times, fragment: combos[i] });
-      setRes((o) => [...o, { f: combos[i], ...r }].sort((a, b) => b.ok - a.ok || (a.avg ?? 1e9) - (b.avg ?? 1e9)));
-    }
-    setProgress(""); beep(true); log("فرگمنت", { combos: combos.length });
-  };
-
-  return (<>
-    <Card title="جست‌وجوی بهترین فرگمنت" icon={<Scissors size={17} />} actions={<><Btn kind="primary" onClick={run}>شروع</Btn><button className="danger" onClick={() => (stop.current = true)}>توقف</button></>}>
-      <Config value={link} set={setLink} />
-      <div className="row">
-        {([["packets", packets, setPackets], ["length (بایت)", sizes, setSizes], ["delay (ms)", delays, setDelays]] as const).map(([n, v, f]) =>
-          <div className="grow" key={n}><Field label={n}><textarea value={v} onChange={(e) => f(e.target.value)} /></Field></div>)}
-      </div>
-      <Field label="دفعات هر ترکیب"><input type="number" min={1} max={10} value={times} onChange={(e) => setTimes(+e.target.value)} /></Field>
-      <p className="muted">ردیف «بدون فرگمنت» مبنای مقایسه است. {progress && <b className="info">در حال تست {progress}</b>}</p>
-    </Card>
-    <Card title="نتایج (بهترین بالا)" icon={<Waves size={17} />}>
-      <Table head={["packets", "length", "delay", "تأخیر", "موفق", ""]} rows={res.map((r) => [
-        r.f?.packets ?? "بدون فرگمنت", r.f?.length ?? "—", r.f?.interval ?? "—", r.avg != null ? `${r.avg} ms` : "—",
-        <Badge tone={r.ok === r.total ? "good" : r.ok ? "warn" : "bad"}>{r.ok}/{r.total}</Badge>,
-        r.f && <button onClick={() => navigator.clipboard.writeText(`${r.f.packets},${r.f.length},${r.f.interval}`)}>کپی</button>])} />
-    </Card>
-  </>);
-}
-
-export function Disrupt() {
-  const { s, beep } = useApp();
-  const [link, setLink] = useStored("vpn.link", "");
+  const [runs, setRuns] = useStored<any[]>("vpn.runs.v2", []);
   const [secs, setSecs] = useState(60);
   const [points, setPoints] = useState<any[]>([]);
-  const [steps, setSteps] = useState<{ name: string; ok: boolean; detail: string }[]>([]);
+  const [steps, setSteps] = useState<[string, boolean, string][]>([]);
   const [verdict, setVerdict] = useState("");
-  const active = useRef(false);
-  useEffect(() => { const un = on<any>("stability", (p) => active.current && setPoints((o) => [...o, p])); return () => { un.then((f) => f()); }; }, []);
+  const [packets, setPackets] = useStored("frag.p", "tlshello\n1-3");
+  const [sizes, setSizes] = useStored("frag.l", "10-20\n40-60\n100-200");
+  const [delays, setDelays] = useStored("frag.d", "10-20\n30-50");
+  const [frags, setFrags] = useState<any[]>([]);
+  const [progress, setProgress] = useState("");
+  const stop = useRef(false), watching = useRef(false), got = useRef<any[]>([]);
+  useEvent<any>("stability", (p) => { if (!watching.current) return; got.current.push(p); setPoints([...got.current]); });
 
-  const diagnose = async () => {
+  const parse = async () => { const n = await call("parse_config", { link }); setNode(n); return n; };
+  const test = (fragment: any = null) => call("xray_test", { link, xray: s.xray, times, fragment });
+
+  const compare = async () => {
+    const n = await parse();
+    // direct lookup: we want the carrier, not the VPN exit
+    const net = await ipInfo("direct").catch(() => ({}) as Net);
+    const operator = read("net.label", "") || net.isp || "نامشخص";
+    const ping = await call("ping", { host: n.host, count: times, v6: n.host.includes(":") }).catch(() => null);
+    const r = await test();
+    const row = { operator, ip: net.ip, server: `${n.host}:${n.port}`, ping: ping?.avg ?? null, loss: ping ? Math.round(ping.loss) : null, delay: r.avg, jitter: r.jitter, engine: r.engine, ok: r.ok, total: r.total, error: r.error, at: Date.now() };
+    setRuns((o) => [row, ...o.filter((x) => !(x.operator === operator && x.server === row.server))]);
+    beep(r.ok > 0); log("تست VPN", row);
+  };
+  const ranked = [...runs].sort((a, b) => b.ok / b.total - a.ok / a.total || (a.delay ?? 1e9) - (b.delay ?? 1e9));
+
+  const diagnoseConfig = async () => {
     setSteps([]); setVerdict("");
-    const n = await call("parse_config", { link });
-    const add = (name: string, ok: boolean, detail: string) => setSteps((o) => [...o, { name, ok, detail }]);
+    const n = await parse();
+    const add = (name: string, ok: boolean, d: string) => setSteps((o) => [...o, [name, ok, d]]);
     const isIp = /^[\d.]+$/.test(n.host) || n.host.includes(":");
     let ip: string = n.host, poisoned = false;
     if (!isIp) {
@@ -110,48 +53,81 @@ export function Disrupt() {
       ip = doh.ips[0] ?? plain.ips[0] ?? n.host;
     }
     const tcp = await call("tcp_ping", { host: ip, port: n.port }).then((t) => ({ ok: true, d: `${t} ms` }), (e) => ({ ok: false, d: String(e) }));
-    add(`TCP به ${ip}:${n.port}`, tcp.ok, tcp.d);
+    add(`TCP ${ip}:${n.port}`, tcp.ok, tcp.d);
     // a certificate error still proves the handshake travelled both ways
     const hello = (sni: string) => call("tls_probe", { host: ip, port: n.port, sni }).then((r) => ({ ok: true, d: `${r.version} · ${r.time} ms` }), (e) => ({ ok: /certificate/i.test(String(e)), d: String(e) }));
     let real = { ok: true, d: "" }, other = { ok: false, d: "" };
     if (tcp.ok && n.security !== "none") {
       real = await hello(n.sni); add(`TLS با SNI ${n.sni}`, real.ok, real.d);
-      other = await hello("www.speedtest.net"); add("TLS با SNI بی‌خطر (شاهد)", other.ok, other.d);
+      other = await hello("www.speedtest.net"); add("TLS با SNI شاهد", other.ok, other.d);
     }
     const x = tcp.ok ? await call("xray_test", { link, xray: s.xray, times: 3, fragment: null }) : null;
-    if (x) add("عبور واقعی از کانفیگ", x.ok > 0, x.ok ? `${x.avg} ms (${x.ok}/${x.total})` : x.error);
-    const v = x?.ok === x?.total && x ? "کانفیگ الان سالم است. برای افت بعد از چند ثانیه، تست پایداری را بگیر."
-      : poisoned ? "احتمالاً DNS دامنه دستکاری شده؛ IP را مستقیم بگذار یا DoH استفاده کن."
-      : !tcp.ok ? "TCP وصل نمی‌شود: IP یا پورت مسدود است (یا سرور خاموش است)."
-      : !real.ok && other.ok ? "با SNI دیگر رد می‌شود ولی با SNI خودت نه: به احتمال زیاد دامنه/ساب‌دامین فیلتر شده."
-      : !real.ok ? "دست‌دهی TLS با هر دو SNI شکست خورد: مشکل روی IP/پورت یا خود سرور است."
-      : "مسیر و TLS سالم‌اند ولی کانفیگ رد نمی‌شود: UUID، path، تنظیم پنل/CDN یا اختلال روی پروتکل را چک کن.";
-    setVerdict(v); beep(!!x?.ok); log("عیب‌یابی", { server: `${n.host}:${n.port}`, verdict: v });
+    if (x) add("درخواست واقعی از داخل کانفیگ", x.ok > 0, x.ok ? `${x.avg} ms (${x.ok}/${x.total})` : x.error);
+    const v = x && x.ok === x.total ? "کانفیگ الان سالم است. برای افت بعد از چند ثانیه تست پایداری را بگیر."
+      : poisoned ? "احتمال دستکاری DNS دامنه (اطمینان متوسط)."
+      : !tcp.ok ? "TCP وصل نمی‌شود: IP/پورت مسدود یا سرور خاموش (اطمینان متوسط)."
+      : !real.ok && other.ok ? "با SNI شاهد پاسخ می‌دهد ولی با SNI خودت نه: احتمال محدودیت روی دامنه (اطمینان متوسط؛ تنظیم سرور هم می‌تواند علت باشد)."
+      : !real.ok ? "TLS با هر دو SNI شکست خورد: مشکل روی IP/پورت یا خود سرور (اطمینان کم)."
+      : "مسیر و TLS سالم‌اند ولی کانفیگ عبور نمی‌کند: UUID، path، تنظیم پنل/CDN یا اختلال روی پروتکل را بررسی کن (اطمینان کم).";
+    setVerdict(v); beep(!!x?.ok); log("عیب‌یابی VPN", { server: `${n.host}:${n.port}`, ok: x?.ok ?? 0, verdict: v });
   };
-  const stability = async () => {
-    setPoints([]); active.current = true;
-    try { await call("stability", { link, xray: s.xray, secs }); beep(true); } finally { active.current = false; }
-  };
-  const pings = points.map((p) => p.ping as number | null);
-  const firstFail = points.find((p) => p.ping == null);
-  const speeds = points.filter((p) => p.kbps != null).map((p) => p.kbps as number);
 
-  return (<>
-    <Card title="دامنه فیلتر است، IP یا چیز دیگر؟" icon={<Stethoscope size={17} />} actions={<Btn kind="primary" onClick={diagnose}>تشخیص</Btn>}>
-      <Config value={link} set={setLink} />
-      <p className="muted">VPN سیستم خاموش باشد تا مسیر واقعی سنجیده شود.</p>
-      {verdict && <p className="info"><b>{verdict}</b></p>}
-      <Table head={["مرحله", "", "جزئیات"]} rows={steps.map((x) => [x.name, <Badge tone={x.ok ? "good" : "bad"}>{x.ok ? "OK" : "خطا"}</Badge>, <small className="ltr">{x.detail}</small>])} />
-    </Card>
-    <Card title="پایداری بعد از اتصال" icon={<Waves size={17} />} actions={<><input type="number" value={secs} min={10} max={600} onChange={(e) => setSecs(+e.target.value)} /><Btn kind="primary" onClick={stability}>اجرای تست (ثانیه)</Btn></>}>
-      <Chart data={pings} unit="ms" />
-      <div className="row">
-        <Field label="میانگین"><b>{avg(pings.filter((p): p is number => p != null)) ?? "—"} ms</b></Field>
-        <Field label="از دست رفته"><b>{pings.filter((p) => p == null).length} / {pings.length}</b></Field>
-        <Field label="اولین قطعی"><b>{firstFail ? `ثانیه ${firstFail.at}` : "—"}</b></Field>
-        <Field label="سرعت نمونه (kbps)"><b className="ltr">{speeds.join(" · ") || "—"}</b></Field>
-      </div>
-      {firstFail?.error && <small className="bad">{firstFail.error}</small>}
-    </Card>
-  </>);
+  const stability = async () => {
+    setPoints([]); got.current = []; watching.current = true;
+    try { await call("stability", { link, xray: s.xray, secs }); beep(true); }
+    finally { watching.current = false; log("پایداری", { samples: got.current.length, lost: got.current.filter((x) => x.ping == null).length, secs }); }
+  };
+  // timeline events derived from the samples
+  const events: [number, string][] = [];
+  let up: boolean | undefined, streak = 0, longest = 0, reconnects = 0;
+  for (const p of points) {
+    const ok = p.ping != null;
+    if (ok !== up) { events.push([p.at, ok ? (up === undefined ? "اولین درخواست موفق" : "بازیابی") : "شکست"]); if (ok && up === false) reconnects++; up = ok; }
+    streak = ok ? streak + 1 : 0; longest = Math.max(longest, streak);
+  }
+  const st = stats(points.map((p) => p.ping));
+  const speeds = points.filter((p) => p.kbps != null).map((p) => p.kbps);
+
+  const search = async () => {
+    stop.current = false; setFrags([]);
+    const combos: any[] = [null];
+    for (const p of lines(packets)) for (const l of lines(sizes)) for (const d of lines(delays)) combos.push({ packets: p, length: l, interval: d });
+    if (combos.length > MAX_COMBOS) throw new Error(`حداکثر ${MAX_COMBOS} ترکیب در هر اجرا (الان ${combos.length})`);
+    for (let i = 0; i < combos.length && !stop.current; i++) {
+      setProgress(`${i + 1}/${combos.length}`);
+      const r = await test(combos[i]);
+      setFrags((o) => [...o, { f: combos[i], ...r }].sort((a, b) => b.ok - a.ok || (a.avg ?? 1e9) - (b.avg ?? 1e9)));
+    }
+    setProgress(""); beep(true);
+  };
+
+  return (
+    <Sheet>
+      <Panel title="کانفیگ" icon={<ShieldCheck size={16} />} actions={<><Field label="دفعات"><input type="number" min={1} max={20} value={times} onChange={(e) => setTimes(+e.target.value)} /></Field><Btn onClick={parse}>بررسی ساختار</Btn><Btn kind="primary" onClick={compare}>تست روی اینترنت فعلی</Btn></>}>
+        <textarea className="ltr" placeholder="vless:// · vmess:// · trojan:// · ss:// · Xray JSON" value={link} onChange={(e) => { setLink(e.target.value.trim()); setNode(undefined); }} />
+        {node && <Facts items={[["پروتکل", node.protocol], ["سرور", <L>{node.host}:{node.port}</L>], ["ترنسپورت", node.network], ["امنیت", node.security], ["SNI", <L>{node.sni}</L>], ["نام", node.name]]} />}
+        <p className="muted">برای مقایسه‌ی اپراتورها: VPN سیستم خاموش، تست، تعویض اینترنت، تست دوباره. برچسب اپراتور را در داشبورد تنظیم کن.</p>
+      </Panel>
+      <Panel title="مقایسه‌ی اپراتورها" icon={<Waves size={16} />} actions={<button className="danger" onClick={() => setRuns([])}>پاک کردن</button>}>
+        {ranked.length > 1 && <p><span className="good">بهترین: {ranked[0].operator}</span> · <span className="bad">بیشترین اختلال: {ranked.at(-1).operator}</span></p>}
+        <Table head={["اپراتور", "سرور", "Ping", "تأخیر واقعی", "Jitter", "راه‌اندازی", "موفقیت", "زمان"]} rows={ranked.map((r) => [r.operator, <L>{r.server}</L>,
+          r.ping != null ? <L>{r.ping} ms · {r.loss}%</L> : "بی‌پاسخ", r.delay != null ? <L>{r.delay} ms</L> : <small className="bad">{r.error}</small>, <L>{r.jitter ?? "—"}</L>, <L>{Math.round(r.engine)} ms</L>,
+          <Badge tone={r.ok === r.total ? "good" : r.ok ? "warn" : "bad"}>{r.ok}/{r.total}</Badge>, new Date(r.at).toLocaleString("fa-IR")])} />
+      </Panel>
+      <Panel title="خط زمانی پایداری" icon={<ChartLine size={16} />} actions={<><input type="number" value={secs} min={10} max={600} onChange={(e) => setSecs(+e.target.value)} /><Btn kind="primary" onClick={stability}>اجرا (ثانیه)</Btn></>}>
+        <div className="stats"><Stat label="دسترس‌پذیری" value={points.length ? `${100 - st.loss}%` : null} /><Stat label="میانگین" value={st.avg} unit="ms" /><Stat label="Jitter" value={st.jitter} unit="ms" /><Stat label="بازیابی" value={points.length ? reconnects : null} /><Stat label="بلندترین دوره‌ی پایدار" value={points.length ? longest * 2 : null} unit="ثانیه" /></div>
+        <Chart series={[points.map((p) => p.ping)]} unit="ms" />
+        {speeds.length > 0 && <p className="muted">سرعت نمونه‌ها (kbps): <L>{speeds.join(" · ")}</L></p>}
+        <Table empty="رویدادی ثبت نشده." head={["ثانیه", "رویداد"]} rows={events.map(([at, e]) => [at, e])} />
+      </Panel>
+      <Panel span={6} title="دامنه، IP یا چیز دیگر؟" icon={<Stethoscope size={16} />} actions={<Btn kind="primary" onClick={diagnoseConfig}>تشخیص</Btn>}>
+        {verdict && <p className="info">{verdict}</p>}
+        <Table head={["مرحله", "", "جزئیات"]} rows={steps.map(([n, ok, d]) => [n, <Badge tone={ok ? "good" : "bad"}>{ok ? "موفق" : "ناموفق"}</Badge>, <small className="ltr">{d}</small>])} />
+      </Panel>
+      <Panel span={6} title="آزمایش فرگمنت (سرور خودت)" icon={<Scissors size={16} />} actions={<><Btn kind="primary" onClick={search}>شروع {progress}</Btn><button className="danger" onClick={() => (stop.current = true)}>توقف</button></>}>
+        <div className="row">{([["packets", packets, setPackets], ["length", sizes, setSizes], ["delay ms", delays, setDelays]] as const).map(([n, v, f]) => <Field key={n} label={n} grow><textarea className="ltr" value={v} onChange={(e) => f(e.target.value)} /></Field>)}</div>
+        <Table head={["تنظیم", "تأخیر", "موفقیت"]} rows={frags.map((r) => [<L>{r.f ? `${r.f.packets} · ${r.f.length} · ${r.f.interval}` : "بدون فرگمنت"}</L>, <L>{r.avg ?? "—"}</L>, <Badge tone={r.ok === r.total ? "good" : r.ok ? "warn" : "bad"}>{r.ok}/{r.total}</Badge>])} />
+      </Panel>
+    </Sheet>
+  );
 }
